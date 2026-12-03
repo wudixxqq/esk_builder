@@ -1,0 +1,152 @@
+name: Build xaga boot image (KernelSU + SuSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: Variant
+        type: choice
+        default: ksu-susfs
+        options:
+          - ksu-susfs
+          - ksu
+          - vnl
+      kernel_ref:
+        description: Kernel ref override (empty = target default "main")
+        type: string
+        default: ""
+      ksu_ref:
+        description: KernelSU ref override (empty = builder default "main")
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  TERM: xterm-256color
+  STOCK_BOOT_URL: https://github.com/wudixxqq/xaga-kernel-actions/releases/download/stock-boot-v1/boot.img
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+                      /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 bc bison bsdextrautils build-essential ccache curl \
+            flex git kmod libfaketime llvm patch tar xz-utils zip zstd
+          uv sync --locked --no-dev
+
+      - name: Show resolved build settings
+        env:
+          PRESET: ${{ inputs.preset }}
+        run: |
+          uv run --locked esk show xaga --preset "$PRESET"
+
+      - name: Build kernel
+        id: build
+        env:
+          PRESET: ${{ inputs.preset }}
+          KERNEL_REF_INPUT: ${{ inputs.kernel_ref }}
+          KSU_REF_INPUT: ${{ inputs.ksu_ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          args=(xaga --preset "$PRESET" --no-notify)
+          if [[ -n "$KERNEL_REF_INPUT" ]]; then
+            args+=(--kernel-ref "$KERNEL_REF_INPUT")
+          fi
+          if [[ -n "$KSU_REF_INPUT" ]]; then
+            args+=(--ksu-ref "$KSU_REF_INPUT")
+          fi
+          status=0
+          uv run --locked esk build "${args[@]}" || status=$?
+          if [[ -f "out/xaga/$PRESET/compiled" ]]; then
+            echo 'compiled=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Locate kernel Image
+        id: locate
+        run: |
+          IMG="$(find "$PWD" -type f -name Image -size +5M -not -path '*/sources/*' -print -quit || true)"
+          if [[ -z "$IMG" ]]; then
+            echo "::error::kernel Image not found"
+            find "$PWD" -maxdepth 3 -type d -print | head -50
+            exit 1
+          fi
+          echo "image=$IMG"
+          echo "image=$IMG" >> "$GITHUB_OUTPUT"
+          ls -l "$IMG"
+
+      - name: Repack boot.img from stock template
+        env:
+          PRESET: ${{ inputs.preset }}
+          IMAGE_PATH: ${{ steps.locate.outputs.image }}
+        run: |
+          mkdir -p dist
+          curl -fL --retry 3 -o stock-boot.img "$STOCK_BOOT_URL"
+          sha256sum stock-boot.img
+          python3 scripts/repack_boot.py \
+            --stock stock-boot.img \
+            --image "$IMAGE_PATH" \
+            --out "dist/xaga-${PRESET}-boot.img"
+          ls -lh dist
+
+      - name: Collect AnyKernel3 package
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p dist
+          find out -name '*-AnyKernel3.zip' -exec cp -v {} dist/ \; || true
+          ls -lh dist || true
+
+      - name: Write summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### xaga / ${{ inputs.preset }}"
+            echo
+            if [[ -f "out/xaga/${{ inputs.preset }}/build.json" ]]; then
+              python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("out/xaga/${{ inputs.preset }}/build.json")
+d = json.loads(p.read_text())
+print(f"- **Kernel version** `{d.get('kernel_version')}`")
+print(f"- **Kernel commit** `{str(d.get('kernel_commit'))[:12]}`")
+print(f"- **Compiler** `{d.get('toolchain')}`")
+PY
+            fi
+            echo
+            echo "**Flashing**"
+            echo
+            echo '```'
+            echo "fastboot flash boot dist/xaga-${{ inputs.preset }}-boot.img"
+            echo "fastboot --disable-verification flash vbmeta vbmeta.img   # AVB signature is stale"
+            echo '```'
+            echo
+            echo "> AVB is not re-signed after the kernel swap. Unlocked bootloader required."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload boot.img and AnyKernel3
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-${{ inputs.preset }}-boot-${{ github.run_id }}
+          path: dist/
+          if-no-files-found: warn
