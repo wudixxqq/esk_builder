@@ -34,8 +34,7 @@ jobs:
     steps:
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
-                      /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           sudo apt-get clean
           df -h /
 
@@ -51,7 +50,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq aria2 bc bison bsdextrautils build-essential ccache curl \
-            flex git kmod libfaketime llvm patch tar xz-utils zip zstd
+            flex git jq kmod libfaketime llvm patch tar xz-utils zip zstd
           uv sync --locked --no-dev
 
       - name: Show resolved build settings
@@ -69,16 +68,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           args=(xaga --preset "$PRESET" --no-notify)
-          if [[ -n "$KERNEL_REF_INPUT" ]]; then
+          if [ -n "$KERNEL_REF_INPUT" ]; then
             args+=(--kernel-ref "$KERNEL_REF_INPUT")
           fi
-          if [[ -n "$KSU_REF_INPUT" ]]; then
+          if [ -n "$KSU_REF_INPUT" ]; then
             args+=(--ksu-ref "$KSU_REF_INPUT")
           fi
           status=0
           uv run --locked esk build "${args[@]}" || status=$?
-          if [[ -f "out/xaga/$PRESET/compiled" ]]; then
-            echo 'compiled=true' >> "$GITHUB_OUTPUT"
+          if [ -f "out/xaga/$PRESET/compiled" ]; then
+            echo "compiled=true" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
 
@@ -86,7 +85,7 @@ jobs:
         id: locate
         run: |
           IMG="$(find "$PWD" -type f -name Image -size +5M -not -path '*/sources/*' -print -quit || true)"
-          if [[ -z "$IMG" ]]; then
+          if [ -z "$IMG" ]; then
             echo "::error::kernel Image not found"
             find "$PWD" -maxdepth 3 -type d -print | head -50
             exit 1
@@ -103,10 +102,7 @@ jobs:
           mkdir -p dist
           curl -fL --retry 3 -o stock-boot.img "$STOCK_BOOT_URL"
           sha256sum stock-boot.img
-          python3 scripts/repack_boot.py \
-            --stock stock-boot.img \
-            --image "$IMAGE_PATH" \
-            --out "dist/xaga-${PRESET}-boot.img"
+          python3 scripts/repack_boot.py --stock stock-boot.img --image "$IMAGE_PATH" --out "dist/xaga-$PRESET-boot.img"
           ls -lh dist
 
       - name: Collect AnyKernel3 package
@@ -118,28 +114,23 @@ jobs:
 
       - name: Write summary
         if: ${{ !cancelled() }}
+        env:
+          PRESET: ${{ inputs.preset }}
         run: |
           {
-            echo "### xaga / ${{ inputs.preset }}"
-            echo
-            if [[ -f "out/xaga/${{ inputs.preset }}/build.json" ]]; then
-              python3 - <<'PY'
-import json, pathlib
-p = pathlib.Path("out/xaga/${{ inputs.preset }}/build.json")
-d = json.loads(p.read_text())
-print(f"- **Kernel version** `{d.get('kernel_version')}`")
-print(f"- **Kernel commit** `{str(d.get('kernel_commit'))[:12]}`")
-print(f"- **Compiler** `{d.get('toolchain')}`")
-PY
+            echo "### xaga / $PRESET"
+            echo ""
+            if [ -f "out/xaga/$PRESET/build.json" ]; then
+              jq -r '"- **Kernel version** `\(.kernel_version)`", "- **Kernel commit** `\(.kernel_commit[0:12])`", "- **Compiler** `\(.toolchain)`"' "out/xaga/$PRESET/build.json"
             fi
-            echo
+            echo ""
             echo "**Flashing**"
-            echo
+            echo ""
             echo '```'
-            echo "fastboot flash boot dist/xaga-${{ inputs.preset }}-boot.img"
-            echo "fastboot --disable-verification flash vbmeta vbmeta.img   # AVB signature is stale"
+            echo "fastboot flash boot dist/xaga-$PRESET-boot.img"
+            echo "fastboot --disable-verification flash vbmeta vbmeta.img"
             echo '```'
-            echo
+            echo ""
             echo "> AVB is not re-signed after the kernel swap. Unlocked bootloader required."
           } >> "$GITHUB_STEP_SUMMARY"
 
